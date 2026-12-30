@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::crypto::decrypt::{PAGE_SIZE, WAL_FRAME_HDR_SIZE, WAL_HDR_SIZE, read_page1};
-use crate::crypto::{Algo, decrypt_database, decrypt_wal, resolve_algo_page1};
+use crate::crypto::{
+    Algo, decrypt_database, decrypt_database_to_file, decrypt_wal, decrypt_wal_to_file,
+    resolve_algo_page1,
+};
 
 /// A decrypted database, with the result of folding in its `-wal`, if any.
 pub struct Decrypted {
@@ -30,13 +33,96 @@ pub struct Decrypted {
     pub bytes: Vec<u8>,
     /// Frames folded in from the `-wal` sidecar (0 when there was nothing to
     /// merge).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub wal_frames: usize,
     /// Why a `-wal` that exists was not merged. The image is then simply the
     /// last checkpoint, i.e. [`decrypt_database`]'s output.
     pub wal_warning: Option<String>,
 }
 
-/// Decrypt `db_path` and, when it has one, replay its `-wal` sidecar.
+/// Summary of streaming decryption written directly to a destination path.
+pub struct DecryptedFile {
+    /// Frames folded in from the `-wal` sidecar (0 when there was nothing to
+    /// merge).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub wal_frames: usize,
+    /// Why a `-wal` that exists was not merged (the output file still holds
+    /// the last checkpoint).
+    pub wal_warning: Option<String>,
+}
+
+/// Stream-decrypt `src_db` directly to `dst_db` and replay its `-wal` sidecar
+/// in place in `dst_db`'s directory (never copying multi-GB databases into
+/// RAM or `/tmp`).
+pub fn decrypt_db_to_path(
+    src_db: &Path,
+    dst_db: &Path,
+    passphrase: &[u8],
+    preferred_algo: &Algo,
+) -> io::Result<DecryptedFile> {
+    let info = decrypt_database_to_file(src_db, dst_db, passphrase, preferred_algo)?;
+    let src_wal = wal_sidecar(src_db);
+    let dst_wal = wal_sidecar(dst_db);
+    let dst_shm = shm_sidecar(dst_db);
+
+    let has_src_wal = match std::fs::metadata(&src_wal) {
+        Ok(m) => m.len() > WAL_HDR_SIZE as u64,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            finalize_journal_mode(dst_db);
+            return Ok(DecryptedFile {
+                wal_frames: 0,
+                wal_warning: Some(format!("无法读取 {}：{e}", src_wal.display())),
+            });
+        }
+    };
+
+    if !has_src_wal {
+        finalize_journal_mode(dst_db);
+        return Ok(DecryptedFile { wal_frames: 0, wal_warning: None });
+    }
+
+    let wal_info = match decrypt_wal_to_file(&info.salt, &src_wal, &dst_wal, passphrase, &info.algo)
+    {
+        Ok(Some(wi)) => wi,
+        Ok(None) => {
+            finalize_journal_mode(dst_db);
+            return Ok(DecryptedFile {
+                wal_frames: 0,
+                wal_warning: Some(
+                    "WAL 头/首页校验不通过（可能来自运行中 QQ 的半截写入）".to_string(),
+                ),
+            });
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&dst_wal);
+            finalize_journal_mode(dst_db);
+            return Ok(DecryptedFile {
+                wal_frames: 0,
+                wal_warning: Some(format!("WAL 解密失败：{e}")),
+            });
+        }
+    };
+
+    match checkpoint_in_place(dst_db, &dst_wal, wal_info.committed_pages) {
+        Ok(()) => {
+            cleanup_sidecars(&dst_wal, &dst_shm);
+            Ok(DecryptedFile { wal_frames: wal_info.frames, wal_warning: None })
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&dst_wal);
+            let _ = std::fs::remove_file(&dst_shm);
+            finalize_journal_mode(dst_db);
+            Ok(DecryptedFile {
+                wal_frames: 0,
+                wal_warning: Some(format!("WAL 回放失败：{e}")),
+            })
+        }
+    }
+}
+
+/// Decrypt `db_path` and, when it has one, replay its `-wal` sidecar (in memory).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decrypt_db_file(path: &Path, passphrase: &[u8], algo: &Algo) -> io::Result<Decrypted> {
     let bytes = std::fs::read(path)?;
     decrypt_db_bytes(&bytes, &wal_sidecar(path), passphrase, algo)
@@ -106,6 +192,65 @@ pub fn wal_sidecar(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push("-wal");
     PathBuf::from(os)
+}
+
+/// `db_path`'s SHM sidecar: `<db_path>-shm`, as SQLite names it.
+fn shm_sidecar(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-shm");
+    PathBuf::from(os)
+}
+
+/// Checkpoint `wal` directly into `db` in place and exit WAL mode so `db` is a
+/// single self-contained file.
+fn checkpoint_in_place(db: &Path, wal: &Path, committed_pages: u32) -> io::Result<()> {
+    {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(sqlite_err)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(sqlite_err)?;
+
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        if committed_pages != 0 && pages < i64::from(committed_pages) {
+            return Err(io::Error::other(format!(
+                "SQLite 只得到 {pages} 页，WAL 最后一个提交却声明 {committed_pages} 页",
+            )));
+        }
+
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .map_err(sqlite_err)?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(io::Error::other(format!(
+                "SQLite 未能退出 WAL 模式（当前为 {mode}）",
+            )));
+        }
+    }
+
+    if std::fs::metadata(wal).is_ok_and(|m| m.len() > 0) {
+        return Err(io::Error::other("SQLite 未能完整回放 WAL"));
+    }
+    Ok(())
+}
+
+/// Best-effort switch of a WAL-less output DB to rollback-journal mode so
+/// downstream read-only viewers don't try to create `-shm` sidecars.
+fn finalize_journal_mode(db: &Path) {
+    if let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        let _ = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get::<_, String>(0));
+    }
+    cleanup_sidecars(&wal_sidecar(db), &shm_sidecar(db));
+}
+
+fn cleanup_sidecars(wal: &Path, shm: &Path) {
+    if std::fs::metadata(wal).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(wal);
+    }
+    if shm.exists() {
+        let _ = std::fs::remove_file(shm);
+    }
 }
 
 /// Let SQLite replay `wal_plain` into `db_plain` and return the merged image.
@@ -383,6 +528,160 @@ mod tests {
         assert_eq!(decrypted.wal_warning, None, "{label}");
         assert_eq!(decrypted.wal_frames, 3, "{label}");
         assert_eq!(integrity(&decrypted.bytes), "ok", "{label}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end synthetic test for streaming `decrypt_db_to_path` (no real QQ
+    /// files needed): encrypts a WAL-mode SQLite DB and its `-wal` with
+    /// `SHA512/SHA512`, passes a *different* preferred algorithm (`SHA1/SHA512`)
+    /// to exercise per-DB fallback, and verifies the streamed output merges the
+    /// WAL in place with no sidecars left behind.
+    #[test]
+    fn stream_decrypt_merges_wal_and_falls_back_algo() {
+        use aes::Aes256;
+        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
+        use cbc::Encryptor;
+        use crate::crypto::cipher::{IV_SIZE, KdfHmac, PageHmac};
+        use crate::crypto::decrypt::{FAST_ITER, HMAC_MASK, KEY_SIZE, SALT_SIZE, derive_key};
+
+        type Aes256CbcEnc = Encryptor<Aes256>;
+
+        let pass = b"stream_test_16by";
+        let actual_algo = Algo { page: PageHmac::Sha512, kdf: KdfHmac::Sha512 };
+        let preferred_algo = Algo { page: PageHmac::Sha1, kdf: KdfHmac::Sha512 };
+        let salt = *b"0123456789abcdef";
+        let reserve = actual_algo.page.reserve(); // 80 bytes
+
+        let key = derive_key(pass, &salt, &actual_algo);
+        let mut hmac_salt = [0u8; SALT_SIZE];
+        for i in 0..SALT_SIZE {
+            hmac_salt[i] = salt[i] ^ HMAC_MASK;
+        }
+        let mut hmac_key = [0u8; KEY_SIZE];
+        actual_algo.pbkdf2(&key, &hmac_salt, FAST_ITER, &mut hmac_key);
+
+        let encrypt_page = |plain: &[u8], page_num: u32| -> Vec<u8> {
+            assert_eq!(plain.len(), PAGE_SIZE);
+            let skip = if page_num == 1 { SALT_SIZE } else { 0 };
+            let enc_len = PAGE_SIZE - skip - reserve;
+            let iv = [page_num as u8; IV_SIZE];
+            let mut ct = plain[skip..skip + enc_len].to_vec();
+            Aes256CbcEnc::new(&key.into(), &iv.into())
+                .encrypt_padded_mut::<NoPadding>(&mut ct, enc_len)
+                .expect("block-aligned");
+
+            let mut out = vec![0u8; PAGE_SIZE];
+            if page_num == 1 {
+                out[..SALT_SIZE].copy_from_slice(&salt);
+            }
+            out[skip..skip + enc_len].copy_from_slice(&ct);
+            let data_end = PAGE_SIZE - reserve;
+            out[data_end..data_end + IV_SIZE].copy_from_slice(&iv);
+
+            let mut hmac_in = Vec::with_capacity(enc_len + IV_SIZE + 4);
+            hmac_in.extend_from_slice(&ct);
+            hmac_in.extend_from_slice(&iv);
+            hmac_in.extend_from_slice(&page_num.to_le_bytes());
+            let mac = actual_algo.page_hmac(&hmac_key, &hmac_in);
+            out[data_end + IV_SIZE..data_end + IV_SIZE + mac.len()].copy_from_slice(&mac);
+            out
+        };
+
+        let wal_cksum = |seed: [u32; 2], chunks: [&[u8]; 2], le: bool| -> [u32; 2] {
+            let mut s = seed;
+            for src in chunks {
+                for pair in src.chunks_exact(8) {
+                    let w0 = if le {
+                        u32::from_le_bytes(pair[..4].try_into().unwrap())
+                    } else {
+                        u32::from_be_bytes(pair[..4].try_into().unwrap())
+                    };
+                    let w1 = if le {
+                        u32::from_le_bytes(pair[4..].try_into().unwrap())
+                    } else {
+                        u32::from_be_bytes(pair[4..].try_into().unwrap())
+                    };
+                    s[0] = s[0].wrapping_add(w0).wrapping_add(s[1]);
+                    s[1] = s[1].wrapping_add(w1).wrapping_add(s[0]);
+                }
+            }
+            s
+        };
+
+        // Create a real WAL-mode SQLite DB with reserved bytes matching `reserve`.
+        // Setting byte 20 and running VACUUM makes SQLite rewrite every page
+        // leaving the trailing `reserve` bytes unused (just like SQLCipher).
+        let dir = scratch_dir().unwrap();
+        let plain_db = dir.join("plain.db");
+        {
+            let conn = Connection::open(&plain_db).unwrap();
+            conn.execute_batch("PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+        }
+        let mut base_bytes = std::fs::read(&plain_db).unwrap();
+        base_bytes[20] = reserve as u8;
+        std::fs::write(&plain_db, &base_bytes).unwrap();
+        {
+            let conn = Connection::open(&plain_db).unwrap();
+            conn.execute_batch("VACUUM; PRAGMA journal_mode=WAL;").unwrap();
+            for i in 0..10 {
+                conn.execute("INSERT INTO t VALUES (?1, ?2)", (i, format!("base-{i}"))).unwrap();
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+
+        let conn = Connection::open(&plain_db).unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+        for i in 10..20 {
+            conn.execute("INSERT INTO t VALUES (?1, ?2)", (i, format!("wal-{i}"))).unwrap();
+        }
+        let plain_base = std::fs::read(&plain_db).unwrap();
+        let plain_wal = std::fs::read(wal_sidecar(&plain_db)).unwrap();
+        drop(conn);
+
+        // Encrypt base DB (with 1024-byte QQ header) and its WAL.
+        let enc_db = dir.join("enc.db");
+        let mut enc_bytes = vec![0u8; EXT_HEADER];
+        enc_bytes[..16].copy_from_slice(b"SQLite header 3\0");
+        for (idx, page) in plain_base.chunks_exact(PAGE_SIZE).enumerate() {
+            enc_bytes.extend_from_slice(&encrypt_page(page, (idx + 1) as u32));
+        }
+        std::fs::write(&enc_db, &enc_bytes).unwrap();
+
+        let le = u32::from_be_bytes(plain_wal[..4].try_into().unwrap()) == 0x377f_0682;
+        let hdr = &plain_wal[..WAL_HDR_SIZE];
+        let hdr_seed = wal_cksum([0, 0], [&hdr[..24], &[]], le);
+        let mut enc_wal = Vec::with_capacity(plain_wal.len());
+        enc_wal.extend_from_slice(hdr);
+        let frame_sz = WAL_FRAME_HDR_SIZE + PAGE_SIZE;
+        let mut running = hdr_seed;
+        for chunk in plain_wal[WAL_HDR_SIZE..].chunks_exact(frame_sz) {
+            let mut fh: [u8; WAL_FRAME_HDR_SIZE] = chunk[..WAL_FRAME_HDR_SIZE].try_into().unwrap();
+            let pg = u32::from_be_bytes(fh[..4].try_into().unwrap());
+            let ep = encrypt_page(&chunk[WAL_FRAME_HDR_SIZE..], pg);
+            running = wal_cksum(running, [&fh[..8], &ep], le);
+            fh[16..20].copy_from_slice(&running[0].to_be_bytes());
+            fh[20..24].copy_from_slice(&running[1].to_be_bytes());
+            enc_wal.extend_from_slice(&fh);
+            enc_wal.extend_from_slice(&ep);
+        }
+        std::fs::write(wal_sidecar(&enc_db), &enc_wal).unwrap();
+
+        // Stream-decrypt using wrong preferred_algo (SHA1/SHA512) -> must fall back
+        // to SHA512/SHA512, merge the WAL in place, and produce a clean DB.
+        let out_db = dir.join("out.db");
+        let res = decrypt_db_to_path(&enc_db, &out_db, pass, &preferred_algo).unwrap();
+        assert_eq!(res.wal_warning, None);
+        assert!(res.wal_frames > 0);
+        assert!(!wal_sidecar(&out_db).exists());
+        assert!(!shm_sidecar(&out_db).exists());
+
+        let out_conn = Connection::open_with_flags(&out_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ic: String = out_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ic, "ok");
+        let count: i64 = out_conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 20);
+        drop(out_conn);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

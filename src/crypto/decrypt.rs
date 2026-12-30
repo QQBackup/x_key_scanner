@@ -17,6 +17,10 @@
 //! algorithm/key brute-forcing. This mirrors nt_helper's manual `decrypt.rs`
 //! path but without the offset-VFS / sqlcipher machinery.
 
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
 use crate::crypto::cipher::{Algo, IV_SIZE};
 
 /// QQ NT prepends this many bytes before the real SQLCipher stream.
@@ -213,6 +217,198 @@ fn plaintext_page(page_num: u32, body: &[u8]) -> Vec<u8> {
         full[..n].copy_from_slice(&body[..n]);
     }
     full
+}
+
+/// Buffer size for streaming file decryption (1 MiB).
+const STREAM_BUF_SIZE: usize = 1024 * 1024;
+
+/// Metadata produced by [`decrypt_database_to_file`].
+#[derive(Debug, Clone, Copy)]
+pub struct StreamDecryptInfo {
+    pub salt: [u8; SALT_SIZE],
+    pub algo: Algo,
+    #[allow(dead_code)]
+    pub total_pages: usize,
+}
+
+/// Metadata produced by [`decrypt_wal_to_file`].
+#[derive(Debug, Clone, Copy)]
+pub struct WalDecryptInfo {
+    pub frames: usize,
+    pub committed_pages: u32,
+}
+
+/// Stream-decrypt a QQ NT database from `src` directly to `dst`, one 4096-byte
+/// page at a time (~2 MiB peak RAM regardless of file size).
+///
+/// Resolves the SQLCipher algorithm pair per file, trying `preferred_algo`
+/// first and falling back to the remaining pairs when a sibling DB uses a
+/// different HMAC/KDF setting.
+pub fn decrypt_database_to_file(
+    src: &Path,
+    dst: &Path,
+    passphrase: &[u8],
+    preferred_algo: &Algo,
+) -> io::Result<StreamDecryptInfo> {
+    let file_len = std::fs::metadata(src)?.len() as usize;
+    if file_len < EXT_HEADER + PAGE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "数据库文件过小（缺少完整的第 1 页）",
+        ));
+    }
+    let total_pages = (file_len - EXT_HEADER) / PAGE_SIZE;
+
+    let mut in_file = File::open(src)?;
+    in_file.seek(SeekFrom::Start(EXT_HEADER as u64))?;
+    let mut page1 = [0u8; PAGE_SIZE];
+    in_file.read_exact(&mut page1)?;
+
+    let algo = resolve_algo_page1(&page1, passphrase, *preferred_algo).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "数据库解密失败（算法或密钥不匹配）",
+        )
+    })?;
+    let mut salt = [0u8; SALT_SIZE];
+    salt.copy_from_slice(&page1[..SALT_SIZE]);
+    let key = derive_key(passphrase, &salt, &algo);
+    let reserve = algo.page.reserve();
+
+    let mut out_file = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(dst)?);
+    let write_res: io::Result<()> = (|| {
+        let dec1 = decrypt_page(&page1, &key, SALT_SIZE, reserve).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "第 1 页解密失败")
+        })?;
+        out_file.write_all(&plaintext_page(1, &dec1))?;
+
+        let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, in_file);
+        let mut page_buf = [0u8; PAGE_SIZE];
+        for page_num in 2..=total_pages {
+            reader.read_exact(&mut page_buf)?;
+            let dec = decrypt_page(&page_buf, &key, 0, reserve).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("第 {page_num} 页解密失败"))
+            })?;
+            out_file.write_all(&plaintext_page(page_num as u32, &dec))?;
+        }
+        out_file.flush()
+    })();
+
+    if let Err(e) = write_res {
+        drop(out_file);
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+
+    Ok(StreamDecryptInfo { salt, algo, total_pages })
+}
+
+/// Stream-decrypt a `-wal` sidecar from `src_wal` directly to `dst_wal`, using
+/// the main database's `salt` and resolved `algo`.
+///
+/// Returns `Ok(None)` when the WAL has no intact replayable frames (unknown
+/// magic, non-4096 page size, broken header checksum, or first frame invalid).
+pub fn decrypt_wal_to_file(
+    salt: &[u8; SALT_SIZE],
+    src_wal: &Path,
+    dst_wal: &Path,
+    passphrase: &[u8],
+    algo: &Algo,
+) -> io::Result<Option<WalDecryptInfo>> {
+    let wal_len = std::fs::metadata(src_wal)?.len() as usize;
+    if wal_len <= WAL_HDR_SIZE {
+        return Ok(None);
+    }
+
+    let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, File::open(src_wal)?);
+    let mut hdr = [0u8; WAL_HDR_SIZE];
+    reader.read_exact(&mut hdr)?;
+
+    let magic = match be_u32(&hdr[0..4]) {
+        Some(m) => m,
+        None => return Ok(None),
+    };
+    let little_endian = match magic {
+        0x377f_0682 => true,
+        0x377f_0683 => false,
+        _ => return Ok(None),
+    };
+    if be_u32(&hdr[8..12]).unwrap_or(0) as usize != PAGE_SIZE {
+        return Ok(None);
+    }
+    let hdr_seed = wal_checksum([0, 0], [&hdr[..24], &[]], little_endian);
+    if hdr_seed != [be_u32(&hdr[24..28]).unwrap(), be_u32(&hdr[28..32]).unwrap()] {
+        return Ok(None);
+    }
+
+    let frame_size = WAL_FRAME_HDR_SIZE + PAGE_SIZE;
+    let total_frames = (wal_len - WAL_HDR_SIZE) / frame_size;
+    let hdr_salt = &hdr[16..24];
+
+    // Pass 1: count intact frames in the current WAL generation.
+    let mut running = hdr_seed;
+    let mut intact = 0usize;
+    let mut committed_pages = 0u32;
+    let mut fh = [0u8; WAL_FRAME_HDR_SIZE];
+    let mut page = [0u8; PAGE_SIZE];
+    for _ in 0..total_frames {
+        reader.read_exact(&mut fh)?;
+        reader.read_exact(&mut page)?;
+        if &fh[8..16] != hdr_salt {
+            break;
+        }
+        running = wal_checksum(running, [&fh[..8], &page], little_endian);
+        if running != [be_u32(&fh[16..20]).unwrap(), be_u32(&fh[20..24]).unwrap()] {
+            break;
+        }
+        let commit_sz = be_u32(&fh[4..8]).unwrap();
+        if commit_sz != 0 {
+            committed_pages = commit_sz;
+        }
+        intact += 1;
+    }
+    if intact == 0 {
+        return Ok(None);
+    }
+
+    // Pass 2: decrypt intact frames and rebuild rolling plaintext checksums.
+    reader.seek(SeekFrom::Start(WAL_HDR_SIZE as u64))?;
+    let key = derive_key(passphrase, salt, algo);
+    let reserve = algo.page.reserve();
+
+    let mut out = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(dst_wal)?);
+    let write_res: io::Result<()> = (|| {
+        out.write_all(&hdr)?;
+        let mut running = hdr_seed;
+        for _ in 0..intact {
+            reader.read_exact(&mut fh)?;
+            reader.read_exact(&mut page)?;
+
+            let page_num = be_u32(&fh[..4]).unwrap();
+            let skip = if page_num == 1 { SALT_SIZE } else { 0 };
+            let body = decrypt_page(&page, &key, skip, reserve).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "WAL 帧解密失败")
+            })?;
+            let plain = plaintext_page(page_num, &body);
+
+            let mut new_hdr = fh;
+            running = wal_checksum(running, [&new_hdr[..8], &plain], little_endian);
+            new_hdr[16..20].copy_from_slice(&running[0].to_be_bytes());
+            new_hdr[20..24].copy_from_slice(&running[1].to_be_bytes());
+
+            out.write_all(&new_hdr)?;
+            out.write_all(&plain)?;
+        }
+        out.flush()
+    })();
+
+    if let Err(e) = write_res {
+        drop(out);
+        let _ = std::fs::remove_file(dst_wal);
+        return Err(e);
+    }
+
+    Ok(Some(WalDecryptInfo { frames: intact, committed_pages }))
 }
 
 /// SQLite's rolling WAL checksum: two 32-bit accumulators advanced over 8-byte

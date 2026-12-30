@@ -405,8 +405,9 @@ fn decrypt_login_db(out_dir: &Path, login_db: &Path, login_algo: Algo) -> io::Re
     // login.db uses the built-in pre-login key + its own detected algo, and its
     // -wal has to be replayed with it: QQ keeps a long-lived WAL, so an account
     // that signed in during this session can be in there and nowhere else.
-    let decrypted = wal_merge::decrypt_db_file(login_db, login_db::PRE_LOGIN_KEY, &login_algo)?;
-    std::fs::write(out_dir.join("login.db"), &decrypted.bytes)?;
+    let dst = out_dir.join("login.db");
+    let decrypted =
+        wal_merge::decrypt_db_to_path(login_db, &dst, login_db::PRE_LOGIN_KEY, &login_algo)?;
     ui::ok(&format!(
         "已解密 login.db{}",
         wal_suffix(decrypted.wal_frames).unwrap_or_default()
@@ -435,7 +436,7 @@ fn decrypt_account_dbs(
     std::fs::create_dir_all(out_dir)?;
 
     let pass = raw_key.to_vec();
-    let entries: Vec<PathBuf> = match std::fs::read_dir(db_dir) {
+    let mut entries: Vec<PathBuf> = match std::fs::read_dir(db_dir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "db"))
@@ -445,6 +446,7 @@ fn decrypt_account_dbs(
             return Ok(());
         }
     };
+    entries.sort();
 
     use indicatif::{ProgressBar, ProgressStyle};
     let bar = ProgressBar::new(entries.len() as u64);
@@ -456,21 +458,23 @@ fn decrypt_account_dbs(
         .progress_chars("██░"),
     );
 
-    let results: Vec<(PathBuf, Option<wal_merge::Decrypted>)> = entries
-        .par_iter()
-        .map(|src| {
-            let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            bar.set_message(name);
-            let done = (|| {
-                let decrypted = wal_merge::decrypt_db_file(src, &pass, &algo).ok()?;
-                let name = src.file_name()?;
-                std::fs::write(out_dir.join(name), &decrypted.bytes).ok()?;
-                Some(decrypted)
-            })();
-            bar.inc(1);
-            (src.clone(), done)
-        })
-        .collect();
+    // Stream one database at a time so multi-GB nt_msg.db + group_msg_fts.db
+    // don't compete for RAM or disk I/O.
+    let mut results: Vec<(PathBuf, Option<wal_merge::DecryptedFile>)> =
+        Vec::with_capacity(entries.len());
+    for src in entries {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        bar.set_message(name);
+        let done = src.file_name().and_then(|file_name| {
+            let dst = out_dir.join(file_name);
+            wal_merge::decrypt_db_to_path(&src, &dst, &pass, &algo).ok()
+        });
+        bar.inc(1);
+        results.push((src, done));
+    }
 
     bar.finish_and_clear();
 
