@@ -66,7 +66,7 @@ pub fn read_page1(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(EXT_HEADER..EXT_HEADER + PAGE_SIZE)
 }
 
-/// Verify a (passphrase, algo) guess against page 1.
+/// Verify a (passphrase, algo) guess against page 1 (salt-first, 4096 bytes).
 ///
 /// The authoritative check is the SQLCipher page HMAC, computed over the page's
 /// *ciphertext* (independent of AES decryption) — exactly nt_helper's
@@ -80,8 +80,10 @@ pub fn read_page1(bytes: &[u8]) -> Option<&[u8]> {
 /// header invariants that live at/after offset 16.
 ///
 /// Returns the derived AES key on success.
-pub fn verify_key(db_bytes: &[u8], passphrase: &[u8], algo: &Algo) -> Option<[u8; KEY_SIZE]> {
-    let page1 = read_page1(db_bytes)?;
+pub fn verify_key_page1(page1: &[u8], passphrase: &[u8], algo: &Algo) -> Option<[u8; KEY_SIZE]> {
+    if page1.len() < PAGE_SIZE {
+        return None;
+    }
     let salt = &page1[..SALT_SIZE];
     let key = derive_key(passphrase, salt, algo);
 
@@ -141,7 +143,27 @@ fn sqlite_header_tail_ok(body: &[u8]) -> bool {
 /// Tries all 12 combinations and returns the first that decrypts page 1. The
 /// algorithm-detection step must not be skipped: uncommon pairs do occur.
 pub fn detect_algo(db_bytes: &[u8], passphrase: &[u8]) -> Option<Verified> {
-    Algo::all().find_map(|algo| verify_key(db_bytes, passphrase, &algo).map(|_| Verified { algo }))
+    let page1 = read_page1(db_bytes)?;
+    detect_algo_page1(page1, passphrase)
+}
+
+/// Brute-force the algorithm pair against a 4096-byte page 1 slice.
+pub fn detect_algo_page1(page1: &[u8], passphrase: &[u8]) -> Option<Verified> {
+    Algo::all()
+        .find_map(|algo| verify_key_page1(page1, passphrase, &algo).map(|_| Verified { algo }))
+}
+
+/// Resolve the algorithm pair for a single database, trying `preferred` first
+/// (usually the one detected from `settings.db`) and falling back to all
+/// remaining pairs when a sibling DB (e.g. `guild1.db`) uses a different HMAC
+/// or KDF setting with the same passphrase.
+pub fn resolve_algo_page1(page1: &[u8], passphrase: &[u8], preferred: Algo) -> Option<Algo> {
+    if verify_key_page1(page1, passphrase, &preferred).is_some() {
+        return Some(preferred);
+    }
+    Algo::all()
+        .filter(|&a| a != preferred)
+        .find(|algo| verify_key_page1(page1, passphrase, algo).is_some())
 }
 
 /// Decrypt an entire QQ NT database to a plaintext SQLite file (in memory).
@@ -270,14 +292,20 @@ pub fn decrypt_wal(db_bytes: &[u8], wal: &[u8], passphrase: &[u8], algo: &Algo) 
 
     let frame_size = WAL_FRAME_HDR_SIZE + PAGE_SIZE;
     let frames = (wal.len() - WAL_HDR_SIZE) / frame_size;
+    let hdr_salt = &hdr[16..24];
 
-    // Pass 1: how much of the log is intact according to the stored, i.e.
-    // ciphertext, checksums?
+    // Pass 1: how much of the log is intact according to the WAL generation
+    // salt and stored (ciphertext) checksums? SQLite reuses WAL slots across
+    // checkpoints, so frames after the current generation carry an older salt
+    // and must stop replay just like a checksum mismatch.
     let mut running = hdr_seed;
     let mut intact = 0usize;
     for i in 0..frames {
         let off = WAL_HDR_SIZE + i * frame_size;
         let fh = &wal[off..off + WAL_FRAME_HDR_SIZE];
+        if &fh[8..16] != hdr_salt {
+            break;
+        }
         let page = &wal[off + WAL_FRAME_HDR_SIZE..off + frame_size];
         running = wal_checksum(running, [&fh[..8], page], little_endian);
         if running != [be_u32(&fh[16..20])?, be_u32(&fh[20..24])?] {
@@ -326,6 +354,40 @@ mod tests {
     /// frame we hand back looks torn. Generate a real WAL and check both the
     /// header and each frame — this pins the word order (magic `0x377f0682`
     /// means little-endian words on any host) and the 8-byte stride.
+    #[test]
+    fn resolve_algo_falls_back_when_sibling_db_uses_different_hmac() {
+        use crate::crypto::cipher::{KdfHmac, PageHmac};
+
+        let pass = b"test_pass_16byte";
+        let actual = Algo { page: PageHmac::Sha512, kdf: KdfHmac::Sha512 };
+        let preferred = Algo { page: PageHmac::Sha1, kdf: KdfHmac::Sha512 };
+
+        // Craft a synthetic encrypted page 1 with a valid PageHmac::Sha512 MAC.
+        let mut page1 = [0x42u8; PAGE_SIZE];
+        let salt = *b"0123456789abcdef";
+        page1[..SALT_SIZE].copy_from_slice(&salt);
+
+        let key = derive_key(pass, &salt, &actual);
+        let mut hmac_salt = [0u8; SALT_SIZE];
+        for i in 0..SALT_SIZE {
+            hmac_salt[i] = salt[i] ^ HMAC_MASK;
+        }
+        let mut hmac_key = [0u8; KEY_SIZE];
+        actual.pbkdf2(&key, &hmac_salt, FAST_ITER, &mut hmac_key);
+
+        let reserve = actual.page.reserve();
+        let data_end = PAGE_SIZE - reserve;
+        let mut hmac_in = Vec::new();
+        hmac_in.extend_from_slice(&page1[SALT_SIZE..data_end]);
+        hmac_in.extend_from_slice(&page1[data_end..data_end + IV_SIZE]);
+        hmac_in.extend_from_slice(&1u32.to_le_bytes());
+        let mac = actual.page_hmac(&hmac_key, &hmac_in);
+        page1[data_end + IV_SIZE..data_end + IV_SIZE + mac.len()].copy_from_slice(&mac);
+
+        assert!(verify_key_page1(&page1, pass, &preferred).is_none());
+        assert_eq!(resolve_algo_page1(&page1, pass, preferred), Some(actual));
+    }
+
     #[test]
     fn wal_checksum_matches_sqlite() {
         let dir = std::env::temp_dir().join(format!("x_key_scanner_cksum_{}", std::process::id()));

@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::crypto::decrypt::{PAGE_SIZE, WAL_FRAME_HDR_SIZE, WAL_HDR_SIZE};
-use crate::crypto::{Algo, decrypt_database, decrypt_wal};
+use crate::crypto::decrypt::{PAGE_SIZE, WAL_FRAME_HDR_SIZE, WAL_HDR_SIZE, read_page1};
+use crate::crypto::{Algo, decrypt_database, decrypt_wal, resolve_algo_page1};
 
 /// A decrypted database, with the result of folding in its `-wal`, if any.
 pub struct Decrypted {
@@ -50,7 +50,19 @@ pub fn decrypt_db_bytes(
     passphrase: &[u8],
     algo: &Algo,
 ) -> io::Result<Decrypted> {
-    let plain = decrypt_database(db_bytes, passphrase, algo).ok_or_else(|| {
+    let page1 = read_page1(db_bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "数据库文件过小（缺少完整的第 1 页）",
+        )
+    })?;
+    let effective_algo = resolve_algo_page1(page1, passphrase, *algo).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "数据库解密失败（算法或密钥不匹配）",
+        )
+    })?;
+    let plain = decrypt_database(db_bytes, passphrase, &effective_algo).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "数据库解密失败（算法或密钥不匹配）",
@@ -72,7 +84,7 @@ pub fn decrypt_db_bytes(
         Err(e) => return Ok(skip(Some(format!("无法读取 {}：{e}", wal_path.display())))),
     };
 
-    let Some(plain_wal) = decrypt_wal(db_bytes, &wal, passphrase, algo) else {
+    let Some(plain_wal) = decrypt_wal(db_bytes, &wal, passphrase, &effective_algo) else {
         return Ok(skip(Some(
             "WAL 头/首页校验不通过（可能来自运行中 QQ 的半截写入）".to_string(),
         )));
