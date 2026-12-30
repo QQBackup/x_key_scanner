@@ -1,5 +1,6 @@
 mod crypto;
 mod locate;
+mod lockbyte;
 mod login_db;
 mod platform;
 mod scan;
@@ -482,10 +483,27 @@ fn decrypt_account_dbs(
         let name = src.file_name().unwrap_or_default().to_string_lossy();
         match done {
             Some(decrypted) => {
-                let suffix = wal_suffix(decrypted.wal_frames).unwrap_or_default();
+                let mut notes = Vec::new();
+                if decrypted.wal_frames > 0 {
+                    notes.push(format!("含 -wal 的 {} 帧", decrypted.wal_frames));
+                }
+                if let lockbyte::LockByteFix::Relocated { ref_page, kind } = &decrypted.lockbyte_fix
+                {
+                    notes.push(format!(
+                        "已修复 >1 GiB 锁页偏移 262145→262144（{kind} @ 页 {ref_page}）"
+                    ));
+                }
+                let suffix = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", notes.join("；"))
+                };
                 ui::ok(&format!("已解密 {name}{suffix}"));
                 if let Some(warning) = &decrypted.wal_warning {
                     ui::warn(&format!("{name} 的 -wal 未合并：{warning}"));
+                }
+                if let lockbyte::LockByteFix::Skipped(reason) = &decrypted.lockbyte_fix {
+                    ui::warn(&format!("{name} 超过 1 GiB 但锁页未自动搬迁：{reason}"));
                 }
             }
             None => {

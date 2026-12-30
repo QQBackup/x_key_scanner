@@ -26,6 +26,7 @@ use crate::crypto::{
     Algo, decrypt_database, decrypt_database_to_file, decrypt_wal, decrypt_wal_to_file,
     resolve_algo_page1,
 };
+use crate::lockbyte::{LockByteFix, relocate_shifted_lockbyte};
 
 /// A decrypted database, with the result of folding in its `-wal`, if any.
 pub struct Decrypted {
@@ -44,11 +45,13 @@ pub struct Decrypted {
 pub struct DecryptedFile {
     /// Frames folded in from the `-wal` sidecar (0 when there was nothing to
     /// merge).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub wal_frames: usize,
     /// Why a `-wal` that exists was not merged (the output file still holds
     /// the last checkpoint).
     pub wal_warning: Option<String>,
+    /// Outcome of QQ NT's >1 GiB shifted lock-byte page (`262145 -> 262144`)
+    /// relocation.
+    pub lockbyte_fix: LockByteFix,
 }
 
 /// Stream-decrypt `src_db` directly to `dst_db` and replay its `-wal` sidecar
@@ -65,60 +68,64 @@ pub fn decrypt_db_to_path(
     let dst_wal = wal_sidecar(dst_db);
     let dst_shm = shm_sidecar(dst_db);
 
-    let has_src_wal = match std::fs::metadata(&src_wal) {
-        Ok(m) => m.len() > WAL_HDR_SIZE as u64,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => {
-            finalize_journal_mode(dst_db);
-            return Ok(DecryptedFile {
-                wal_frames: 0,
-                wal_warning: Some(format!("无法读取 {}：{e}", src_wal.display())),
-            });
-        }
+    let (wal_frames, wal_warning, wal_relocated_std_lock_page) =
+        match std::fs::metadata(&src_wal) {
+            Ok(m) if m.len() > WAL_HDR_SIZE as u64 => match decrypt_wal_to_file(
+                &info.salt,
+                &src_wal,
+                &dst_wal,
+                passphrase,
+                &info.algo,
+                info.shifted_lockbyte_zero,
+            ) {
+                Ok(Some(wi)) => match checkpoint_in_place(dst_db, &dst_wal, wi.committed_pages) {
+                    Ok(()) => {
+                        cleanup_sidecars(&dst_wal, &dst_shm);
+                        (wi.frames, None, wi.relocated_std_lock_page)
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&dst_wal);
+                        let _ = std::fs::remove_file(&dst_shm);
+                        finalize_journal_mode(dst_db);
+                        (0, Some(format!("WAL 回放失败：{e}")), false)
+                    }
+                },
+                Ok(None) => {
+                    finalize_journal_mode(dst_db);
+                    (
+                        0,
+                        Some("WAL 头/首页校验不通过（可能来自运行中 QQ 的半截写入）".to_string()),
+                        false,
+                    )
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dst_wal);
+                    finalize_journal_mode(dst_db);
+                    (0, Some(format!("WAL 解密失败：{e}")), false)
+                }
+            },
+            Ok(_) => {
+                finalize_journal_mode(dst_db);
+                (0, None, false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                finalize_journal_mode(dst_db);
+                (0, None, false)
+            }
+            Err(e) => {
+                finalize_journal_mode(dst_db);
+                (0, Some(format!("无法读取 {}：{e}", src_wal.display())), false)
+            }
+        };
+
+    let lockbyte_fix = if info.shifted_lockbyte_zero {
+        relocate_shifted_lockbyte(dst_db, wal_relocated_std_lock_page)
+            .unwrap_or_else(|e| LockByteFix::Skipped(format!("锁页修复出错：{e}")))
+    } else {
+        LockByteFix::NotNeeded
     };
 
-    if !has_src_wal {
-        finalize_journal_mode(dst_db);
-        return Ok(DecryptedFile { wal_frames: 0, wal_warning: None });
-    }
-
-    let wal_info = match decrypt_wal_to_file(&info.salt, &src_wal, &dst_wal, passphrase, &info.algo)
-    {
-        Ok(Some(wi)) => wi,
-        Ok(None) => {
-            finalize_journal_mode(dst_db);
-            return Ok(DecryptedFile {
-                wal_frames: 0,
-                wal_warning: Some(
-                    "WAL 头/首页校验不通过（可能来自运行中 QQ 的半截写入）".to_string(),
-                ),
-            });
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dst_wal);
-            finalize_journal_mode(dst_db);
-            return Ok(DecryptedFile {
-                wal_frames: 0,
-                wal_warning: Some(format!("WAL 解密失败：{e}")),
-            });
-        }
-    };
-
-    match checkpoint_in_place(dst_db, &dst_wal, wal_info.committed_pages) {
-        Ok(()) => {
-            cleanup_sidecars(&dst_wal, &dst_shm);
-            Ok(DecryptedFile { wal_frames: wal_info.frames, wal_warning: None })
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dst_wal);
-            let _ = std::fs::remove_file(&dst_shm);
-            finalize_journal_mode(dst_db);
-            Ok(DecryptedFile {
-                wal_frames: 0,
-                wal_warning: Some(format!("WAL 回放失败：{e}")),
-            })
-        }
-    }
+    Ok(DecryptedFile { wal_frames, wal_warning, lockbyte_fix })
 }
 
 /// Decrypt `db_path` and, when it has one, replay its `-wal` sidecar (in memory).

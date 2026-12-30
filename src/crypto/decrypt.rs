@@ -227,8 +227,9 @@ const STREAM_BUF_SIZE: usize = 1024 * 1024;
 pub struct StreamDecryptInfo {
     pub salt: [u8; SALT_SIZE],
     pub algo: Algo,
-    #[allow(dead_code)]
-    pub total_pages: usize,
+    /// True when the encrypted DB spans > 1 GiB and page 262,144 (QQ NT's
+    /// shifted lock-byte page) was all zeros on disk.
+    pub shifted_lockbyte_zero: bool,
 }
 
 /// Metadata produced by [`decrypt_wal_to_file`].
@@ -236,6 +237,9 @@ pub struct StreamDecryptInfo {
 pub struct WalDecryptInfo {
     pub frames: usize,
     pub committed_pages: u32,
+    /// True when a WAL frame for standard SQLite's lock-byte page (262,145) was
+    /// rewritten to target QQ's empty page 262,144 instead.
+    pub relocated_std_lock_page: bool,
 }
 
 /// Stream-decrypt a QQ NT database from `src` directly to `dst`, one 4096-byte
@@ -275,6 +279,7 @@ pub fn decrypt_database_to_file(
     let key = derive_key(passphrase, &salt, &algo);
     let reserve = algo.page.reserve();
 
+    let mut shifted_lockbyte_zero = false;
     let mut out_file = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(dst)?);
     let write_res: io::Result<()> = (|| {
         let dec1 = decrypt_page(&page1, &key, SALT_SIZE, reserve).ok_or_else(|| {
@@ -286,6 +291,16 @@ pub fn decrypt_database_to_file(
         let mut page_buf = [0u8; PAGE_SIZE];
         for page_num in 2..=total_pages {
             reader.read_exact(&mut page_buf)?;
+            if page_num as u32 == crate::lockbyte::QQ_LOCK_PAGE
+                && page_buf.iter().all(|&b| b == 0)
+            {
+                // QQ NT's shifted 1 GiB lock-byte page is never written or
+                // encrypted; keep it all-zero so `lockbyte` can relocate page
+                // 262,145 into this slot cleanly.
+                shifted_lockbyte_zero = true;
+                out_file.write_all(&[0u8; PAGE_SIZE])?;
+                continue;
+            }
             let dec = decrypt_page(&page_buf, &key, 0, reserve).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("第 {page_num} 页解密失败"))
             })?;
@@ -300,11 +315,16 @@ pub fn decrypt_database_to_file(
         return Err(e);
     }
 
-    Ok(StreamDecryptInfo { salt, algo, total_pages })
+    Ok(StreamDecryptInfo { salt, algo, shifted_lockbyte_zero })
 }
 
 /// Stream-decrypt a `-wal` sidecar from `src_wal` directly to `dst_wal`, using
 /// the main database's `salt` and resolved `algo`.
+///
+/// When `relocate_std_lock_page` is true (a >1 GiB QQ NT DB whose page 262,144
+/// is all-zero), any WAL frame targeting page 262,145 is retargeted to page
+/// 262,144 before recomputing the WAL checksum so SQLite never writes into its
+/// 1 GiB lock-byte region during checkpointing (critical on Windows).
 ///
 /// Returns `Ok(None)` when the WAL has no intact replayable frames (unknown
 /// magic, non-4096 page size, broken header checksum, or first frame invalid).
@@ -314,6 +334,7 @@ pub fn decrypt_wal_to_file(
     dst_wal: &Path,
     passphrase: &[u8],
     algo: &Algo,
+    relocate_std_lock_page: bool,
 ) -> io::Result<Option<WalDecryptInfo>> {
     let wal_len = std::fs::metadata(src_wal)?.len() as usize;
     if wal_len <= WAL_HDR_SIZE {
@@ -376,6 +397,7 @@ pub fn decrypt_wal_to_file(
     let key = derive_key(passphrase, salt, algo);
     let reserve = algo.page.reserve();
 
+    let mut relocated_std_lock_page = false;
     let mut out = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(dst_wal)?);
     let write_res: io::Result<()> = (|| {
         out.write_all(&hdr)?;
@@ -392,6 +414,10 @@ pub fn decrypt_wal_to_file(
             let plain = plaintext_page(page_num, &body);
 
             let mut new_hdr = fh;
+            if relocate_std_lock_page && page_num == crate::lockbyte::STD_LOCK_PAGE {
+                new_hdr[..4].copy_from_slice(&crate::lockbyte::QQ_LOCK_PAGE.to_be_bytes());
+                relocated_std_lock_page = true;
+            }
             running = wal_checksum(running, [&new_hdr[..8], &plain], little_endian);
             new_hdr[16..20].copy_from_slice(&running[0].to_be_bytes());
             new_hdr[20..24].copy_from_slice(&running[1].to_be_bytes());
@@ -408,7 +434,11 @@ pub fn decrypt_wal_to_file(
         return Err(e);
     }
 
-    Ok(Some(WalDecryptInfo { frames: intact, committed_pages }))
+    Ok(Some(WalDecryptInfo {
+        frames: intact,
+        committed_pages,
+        relocated_std_lock_page,
+    }))
 }
 
 /// SQLite's rolling WAL checksum: two 32-bit accumulators advanced over 8-byte
